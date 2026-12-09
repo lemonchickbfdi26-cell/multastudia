@@ -350,9 +350,23 @@ class EditorActivity : Activity(), CanvasHost {
         }
         when (cv.tool) {
             Tool.BRUSH, Tool.LINE, Tool.RECT, Tool.OVAL -> {
-                sp.addView(sliderRow("Размер", 1, 150, b.size.toInt()) { b.size = it.toFloat() })
+                if (cv.tool == Tool.BRUSH) {
+                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                    row.addView(label("Кисть", 13f, C.DIM), lp(dp(96f), WRAP))
+                    fun chip(t: String, on: Boolean, pixel: Boolean) = label(t, 13f, if (on) C.TEXT else C.DIM).apply {
+                        background = rounded(if (on) C.ACCENT else C.CARD2, dp(12f).toFloat())
+                        setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+                        setOnClickListener { if (b.pixel != pixel) { b.pixel = pixel; cv.invalidate(); showSettings() } }
+                    }
+                    row.addView(chip("Обычная", !b.pixel, false))
+                    row.addView(View(this), lp(dp(8f), 1))
+                    row.addView(chip("Пиксельная", b.pixel, true))
+                    sp.addView(row)
+                }
+                val pix = cv.tool == Tool.BRUSH && b.pixel
+                sp.addView(sliderRow(if (pix) "Пиксель" else "Размер", 1, if (pix) 64 else 150, if (pix) b.size.toInt().coerceAtMost(64) else b.size.toInt(), { if (pix) "${it}px" else it.toString() }) { b.size = it.toFloat() })
                 sp.addView(sliderRow("Прозрачность", 5, 100, b.opacity * 100 / 255, { "$it%" }) { b.opacity = it * 255 / 100 })
-                if (cv.tool == Tool.BRUSH) sp.addView(sliderRow("Сглаживание", 0, 10, b.smoothing) { b.smoothing = it })
+                if (cv.tool == Tool.BRUSH && !b.pixel) sp.addView(sliderRow("Сглаживание", 0, 10, b.smoothing) { b.smoothing = it })
                 colorRow()
             }
             Tool.ERASER -> sp.addView(sliderRow("Размер", 2, 250, cv.eraserSize.toInt()) { cv.eraserSize = it.toFloat() })

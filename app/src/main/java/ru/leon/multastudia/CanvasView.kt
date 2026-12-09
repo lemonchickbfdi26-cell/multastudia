@@ -27,6 +27,8 @@ class BrushSettings {
     var opacity = 255
     var smoothing = 3
     var color = Color.BLACK
+    /** Пиксельная кисть: рисует квадратами по сетке, без сглаживания краёв. */
+    var pixel = false
 }
 
 interface CanvasHost {
@@ -123,6 +125,11 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
         xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     }
+    /** Пиксельная кисть: чёткие квадраты без размытия краёв. */
+    private val pixelPaint = Paint().apply { style = Paint.Style.FILL; isAntiAlias = false }
+    private val pixelSeen = HashSet<Long>()
+    private var pgx = 0; private var pgy = 0
+    private val isPixelStroke get() = tool == Tool.BRUSH && brush.pixel
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val layerPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -223,6 +230,7 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
         val frame = host.currentFrame()
         val cur = host.currentLayer()
         val fi = host.frameIndex()
+        layerPaint.isFilterBitmap = !brush.pixel   // в пиксельном режиме пиксели видны чётко при зуме
         for (l in p.layers) {
             if (!l.visible && l !== cur) continue
             val base = if (l.visible) l.opacity else 60
@@ -358,7 +366,7 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
     }
 
     private fun drawLive(c: Canvas, s: Float) {
-        if (stroking && tool == Tool.BRUSH) c.drawPath(livePath, brushPaint)
+        if (stroking && tool == Tool.BRUSH && !brush.pixel) c.drawPath(livePath, brushPaint)
         if (shapeActive) c.drawPath(shapePath(), brushPaint)
         sel?.let { c.drawBitmap(it.bmp, it.matrix, bmpPaint) }
         if (lassoing) {
@@ -958,6 +966,41 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
         brushPaint.color = brush.color
         brushPaint.alpha = Color.alpha(brush.color) * brush.opacity / 255
         brushPaint.strokeWidth = brush.size
+        pixelPaint.color = brush.color
+        pixelPaint.alpha = Color.alpha(brush.color) * brush.opacity / 255
+    }
+
+    // ---------- пиксельная кисть ----------
+    private fun pixelGrid(): Float = brush.size.coerceAtLeast(1f)
+    private fun gridX(x: Float) = Math.floor(((x - p.marginX) / pixelGrid()).toDouble()).toInt()
+    private fun gridY(y: Float) = Math.floor(((y - p.marginY) / pixelGrid()).toDouble()).toInt()
+
+    /** Закрасить одну клетку сетки (один раз за штрих, чтобы прозрачность не накапливалась). */
+    private fun plotPixel(cell: Bitmap, gx: Int, gy: Int) {
+        val key = (gx.toLong() shl 32) or (gy.toLong() and 0xFFFFFFFFL)
+        if (!pixelSeen.add(key)) return
+        val s = pixelGrid()
+        val l = p.marginX + gx * s; val t = p.marginY + gy * s
+        Canvas(cell).drawRect(l, t, l + s, t + s, pixelPaint)
+        strokeDirty.union(l, t); strokeDirty.union(l + s, t + s)
+    }
+
+    /** Линия клеток от предыдущей до новой (алгоритм Брезенхэма) — без дырок при быстром движении. */
+    private fun pixelLineTo(x: Float, y: Float) {
+        val cell = currentCell()
+        var x0 = pgx; var y0 = pgy
+        val x1 = gridX(x); val y1 = gridY(y)
+        val dx = Math.abs(x1 - x0); val dy = -Math.abs(y1 - y0)
+        val stx = if (x0 < x1) 1 else -1; val sty = if (y0 < y1) 1 else -1
+        var err = dx + dy
+        while (true) {
+            plotPixel(cell, x0, y0)
+            if (x0 == x1 && y0 == y1) break
+            val e2 = 2 * err
+            if (e2 >= dy) { err += dy; x0 += stx }
+            if (e2 <= dx) { err += dx; y0 += sty }
+        }
+        pgx = x1; pgy = y1
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1116,6 +1159,14 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
                 currentCell()
                 updateBrushPaint()
                 erasePaint.strokeWidth = eraserSize
+                if (isPixelStroke) {
+                    stroking = true; strokePoints = 0; strokeStartTime = System.currentTimeMillis()
+                    pixelSeen.clear(); livePath.reset()
+                    pgx = gridX(x); pgy = gridY(y)
+                    strokeDirty.set(x, y, x, y)
+                    plotPixel(currentCell(), pgx, pgy)
+                    invalidate(); return
+                }
                 stroking = true; strokePoints = 0; strokeStartTime = System.currentTimeMillis()
                 sx = x; sy = y; lx = x; ly = y
                 livePath.reset(); livePath.moveTo(x, y); livePath.lineTo(x + 0.01f, y)
@@ -1139,6 +1190,7 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
         when (tool) {
             Tool.BRUSH, Tool.ERASER -> {
                 if (!stroking) return
+                if (isPixelStroke) { strokePoints++; pixelLineTo(x, y); invalidate(); return }
                 val f = (1f - brush.smoothing * 0.085f).coerceAtLeast(0.12f)
                 val k = if (tool == Tool.ERASER) 1f else f
                 sx += (x - sx) * k; sy += (y - sy) * k
@@ -1165,6 +1217,11 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
             Tool.BRUSH, Tool.ERASER -> {
                 if (!stroking) return
                 stroking = false
+                if (isPixelStroke) {
+                    pixelLineTo(x, y); pixelSeen.clear()
+                    commitEdit(Rect((strokeDirty.left - 2).toInt(), (strokeDirty.top - 2).toInt(), (strokeDirty.right + 3).toInt(), (strokeDirty.bottom + 3).toInt()))
+                    invalidate(); return
+                }
                 val cell = currentCell()
                 val pad: Float
                 if (tool == Tool.BRUSH) {
@@ -1204,10 +1261,11 @@ class CanvasView(ctx: Context, private val p: Project, private val host: CanvasH
     private fun cancelTool() {
         if (stroking) {
             stroking = false
-            if (tool == Tool.ERASER) {
+            if (tool == Tool.ERASER || isPixelStroke) {
+                pixelSeen.clear()
                 val sh = shadow
                 if (sh != null) {
-                    val pad = eraserSize + 3
+                    val pad = (if (tool == Tool.ERASER) eraserSize else 0f) + 3
                     val r = Rect((strokeDirty.left - pad).toInt(), (strokeDirty.top - pad).toInt(), (strokeDirty.right + pad).toInt(), (strokeDirty.bottom + pad).toInt())
                     if (r.intersect(0, 0, sh.width, sh.height)) UndoManager.paste(currentCell(), UndoManager.cut(sh, r), r)
                 }
