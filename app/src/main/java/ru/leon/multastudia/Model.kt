@@ -191,6 +191,15 @@ class Project(val dir: File) {
     }
     fun cameraXf(idx: Int): Xf = camera.eval(frames, idx, cameraDefault())
 
+    /** Сразу записать кусочек на диск, не держа его в памяти (для импорта видео, из фонового потока). */
+    fun writeCellFile(layerId: Int, frameId: Int, bmp: Bitmap) {
+        dir.mkdirs()
+        val file = cellFile(layerId, frameId)
+        val tmp = File(dir, file.name + ".tmp")
+        FileOutputStream(tmp).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        tmp.renameTo(file)
+    }
+
     fun hasCellData(layerId: Int, frameId: Int): Boolean =
         cells.containsKey(key(layerId, frameId)) || cellFile(layerId, frameId).exists()
 

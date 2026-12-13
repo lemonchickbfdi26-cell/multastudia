@@ -78,6 +78,7 @@ class EditorActivity : Activity(), CanvasHost {
         const val REQ_PNG_DIR = 3
         const val REQ_PNG_ONE = 4
         const val REQ_MP4 = 5
+        const val REQ_VIDEO = 6
     }
 
     // ===================================================================
@@ -247,7 +248,7 @@ class EditorActivity : Activity(), CanvasHost {
         val copyBtn = IconButton(this, Ico.COPY, "Копир.", 24f).apply { setOnClickListener { copyFrame() } }
         pasteBtn = IconButton(this, Ico.PASTE, "Вставить", 24f).apply { setOnClickListener { pasteFrame() } }
         onionBtn = IconButton(this, Ico.ONION, "Калька", 24f).apply { setOnClickListener { cv.onion = !cv.onion; cv.invalidate(); refreshButtons() } }
-        val imgBtn = IconButton(this, Ico.IMAGE, "Картинка", 24f).apply { setOnClickListener { pickImage() } }
+        val imgBtn = IconButton(this, Ico.IMAGE, "Импорт", 24f).apply { setOnClickListener { importMenu() } }
         for (b in listOf(undoBtn, redoBtn, copyBtn, pasteBtn, onionBtn, imgBtn)) bottom.addView(b, lp(0, WRAP, 1f))
         root.addView(bottom, lp(MATCH, WRAP))
 
@@ -749,20 +750,22 @@ class EditorActivity : Activity(), CanvasHost {
         refreshKeyPanel()
     }
 
-    private fun rebuildStrip() {
+    /** [lazy] — не собирать устаревшие превьюшки сразу, а дорисовать их понемногу (после импорта видео). */
+    private fun rebuildStrip(lazy: Boolean = false) {
         frameStrip.removeAllViews()
         thumbKeyBadges.clear()
-        p.frames.forEachIndexed { i, f -> frameStrip.addView(makeThumb(i, f)) }
+        p.frames.forEachIndexed { i, f -> frameStrip.addView(makeThumb(i, f, lazy)) }
         refreshStripSelection()
         updateKeyBadges()
+        if (lazy) refreshThumbsLazy()
     }
 
-    private fun makeThumb(i: Int, f: Frame): View {
+    private fun makeThumb(i: Int, f: Frame, lazy: Boolean = false): View {
         val box = FrameLayout(this)
         val img = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
-            setImageBitmap(p.preview(f))
+            if (!(lazy && f.previewDirty)) setImageBitmap(p.preview(f))
         }
         box.addView(img, FrameLayout.LayoutParams(MATCH, MATCH))
         val num = label("${i + 1}", 11f, Color.WHITE).apply {
@@ -1121,6 +1124,136 @@ class EditorActivity : Activity(), CanvasHost {
         try { startActivityForResult(Intent.createChooser(i, "Картинка"), REQ_IMAGE) } catch (e: Throwable) { toast("Нет приложения для выбора картинок") }
     }
 
+    private fun importMenu() {
+        AlertDialog.Builder(this, R.style.DialogTheme).setTitle("Импорт")
+            .setItems(arrayOf("🖼  Картинка", "🎬  Видео (разложить на кадры)")) { _, w ->
+                if (w == 0) pickImage() else pickVideo()
+            }.show()
+    }
+
+    // ===================================================================
+    // Видео
+    // ===================================================================
+
+    private fun pickVideo() {
+        val i = Intent(Intent.ACTION_GET_CONTENT).apply { type = "video/*"; addCategory(Intent.CATEGORY_OPENABLE) }
+        try { startActivityForResult(Intent.createChooser(i, "Видео"), REQ_VIDEO) } catch (e: Throwable) { toast("Нет приложения для выбора видео") }
+    }
+
+    private fun videoDialog(uri: Uri) {
+        if (p.layers.size >= 12) { toast("Уже 12 слоёв — удали лишний, чтобы добавить видео"); return }
+        val info = VideoImport.probe(this, uri) ?: run { toast("Не удалось открыть видео"); return }
+        val fps = p.fps
+        val durT = (info.durationMs / 100).toInt().coerceAtLeast(1)   // в десятых долях секунды
+        val maxLenT = (VideoImport.MAX_FRAMES * 10 / fps).coerceAtLeast(1)
+        var startT = 0
+        var lenT = minOf(durT, 100, maxLenT)
+        var fill = false
+        var ghost = false
+        fun sec(t: Int) = String.format(java.util.Locale.US, "%.1f с", t / 10f)
+        fun realLenMs(): Long = (minOf(lenT, durT - startT).coerceAtLeast(1) * 100L)
+        fun count() = VideoImport.frameCount(realLenMs(), fps)
+
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18f), dp(6f), dp(18f), dp(4f)) }
+        box.addView(label("Видео: ${sec(durT)}" + if (info.w > 0) ", ${info.w}×${info.h}" else "", 13f, C.DIM))
+        val summary = label("", 14f).apply { setPadding(0, dp(8f), 0, dp(8f)) }
+        fun upd() {
+            val n = count()
+            val cut = (realLenMs() / 1000f * fps).toInt() > VideoImport.MAX_FRAMES
+            summary.text = "Получится кадров: $n ($fps кадр/с), с кадра ${frameIdx + 1}" +
+                (if (cut) "\nБольше ${VideoImport.MAX_FRAMES} за раз нельзя — возьми кусок покороче" else "")
+        }
+        box.addView(sliderRow("Начало", 0, durT - 1, startT, { sec(it) }) { startT = it; upd() })
+        box.addView(sliderRow("Длина", 1, durT, lenT, { sec(it) }) { lenT = it; upd() })
+
+        fun chip(t: String) = label(t, 13f).apply { setPadding(dp(12f), dp(8f), dp(12f), dp(8f)) }
+        val fitRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        fitRow.addView(label("Размер", 13f, C.DIM), lp(dp(96f), WRAP))
+        val cFit = chip("Вписать"); val cFill = chip("Заполнить")
+        fun paintFit() {
+            cFit.background = rounded(if (!fill) C.ACCENT else C.CARD2, dp(12f).toFloat())
+            cFill.background = rounded(if (fill) C.ACCENT else C.CARD2, dp(12f).toFloat())
+        }
+        cFit.setOnClickListener { fill = false; paintFit() }
+        cFill.setOnClickListener { fill = true; paintFit() }
+        fitRow.addView(cFit); fitRow.addView(View(this), lp(dp(8f), 1)); fitRow.addView(cFill)
+        paintFit()
+        box.addView(fitRow, lp(MATCH, WRAP).apply { topMargin = dp(6f) })
+
+        val cGhost = chip("Полупрозрачно (для обводки)")
+        fun paintGhost() { cGhost.background = rounded(if (ghost) C.PURPLE else C.CARD2, dp(12f).toFloat()); cGhost.text = (if (ghost) "✓ " else "") + "Полупрозрачно (для обводки)" }
+        cGhost.setOnClickListener { ghost = !ghost; paintGhost() }
+        paintGhost()
+        box.addView(cGhost, lp(WRAP, WRAP).apply { topMargin = dp(8f) })
+
+        upd()
+        box.addView(summary)
+        box.addView(label("Видео ляжет отдельным слоем под текущий. Звук не переносится.", 12f, C.DIM))
+
+        AlertDialog.Builder(this, R.style.DialogTheme).setTitle("Импорт видео").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Импортировать") { _, _ -> runVideoImport(uri, info, startT * 100L, count(), fill, ghost) }
+            .setNegativeButton("Отмена", null).show()
+    }
+
+    private fun runVideoImport(uri: Uri, info: VideoImport.Info, startMs: Long, count: Int, fill: Boolean, ghost: Boolean) {
+        stopPlay(); cv.commitFloat(); flushKeys()
+        p.saveDirty(wait = true)
+        val n = p.layers.count { it.name.startsWith("Видео") } + 1
+        val layer = Layer(p.newId(), "Видео $n").apply { if (ghost) opacity = 128 }
+        // план: какой кадр мультфильма получает какой момент видео (с учётом растянутых кадров)
+        val plan = ArrayList<Pair<Frame, Long>>()
+        val newFrames = ArrayList<Frame>()
+        var pos = 0
+        var i = frameIdx
+        while (pos < count) {
+            val f = if (i < p.frames.size) p.frames[i] else Frame(p.newId()).also { newFrames.add(it) }
+            plan.add(f to (startMs + pos * 1000L / p.fps))
+            pos += f.hold.coerceAtLeast(1)
+            i++
+        }
+
+        val cancel = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pbox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(20f), dp(20f), dp(20f), dp(10f)) }
+        pbox.addView(ProgressBar(this))
+        val txt = label("Открываю видео…", 14f).apply { gravity = Gravity.CENTER }
+        pbox.addView(txt)
+        val dlg = AlertDialog.Builder(this, R.style.DialogTheme).setTitle("Раскладываю видео на кадры").setView(pbox)
+            .setCancelable(false).setNegativeButton("Стоп", null).create()
+        dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_NEGATIVE)?.setOnClickListener { cancel.set(true); txt.text = "Останавливаю…" }
+
+        val times = plan.map { it.second }
+        Thread {
+            var done = 0
+            val err = try {
+                VideoImport.extract(this, uri, p, info, times, fill, cancel) { k, world ->
+                    p.writeCellFile(layer.id, plan[k].first.id, world)
+                    done = k + 1
+                    ui.post { if (!cancel.get()) txt.text = "Кадр ${k + 1} из ${plan.size}" }
+                }
+                null
+            } catch (e: Throwable) { e.message ?: e.toString() }
+            val finalDone = done
+            ui.post { dlg.dismiss(); finishVideoImport(layer, plan, newFrames, finalDone, err) }
+        }.start()
+    }
+
+    private fun finishVideoImport(layer: Layer, plan: List<Pair<Frame, Long>>, newFrames: List<Frame>, done: Int, err: String?) {
+        if (done == 0) { toast(if (err != null) "Ошибка: $err" else "Видео не добавлено"); return }
+        val used = plan.take(done).map { it.first }
+        val usedSet = used.toHashSet()
+        p.layers.add(layerIdx.coerceIn(0, p.layers.size), layer)
+        layerIdx += 1   // остаёмся на своём слое для рисования, видео — под ним
+        p.frames.addAll(newFrames.filter { it in usedSet })
+        for (f in used) f.previewDirty = true
+        p.saveMeta()
+        rebuildStrip(lazy = true)
+        goToFrame(frameIdx)
+        refreshLayerBtn()
+        cv.invalidate()
+        toast("Видео добавлено: $done кадр(ов) на слой «${layer.name}»" + if (done < plan.size) " (остановлено)" else "")
+    }
+
     private fun loadImage(uri: Uri): Bitmap? {
         return try {
             val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1197,6 +1330,7 @@ class EditorActivity : Activity(), CanvasHost {
                 if (cv.tool != Tool.LASSO) selectTool(Tool.LASSO)
                 cv.startFloat(bmp)
             }
+            REQ_VIDEO -> videoDialog(uri)
             REQ_GIF -> exportGif(uri)
             REQ_MP4 -> exportMp4(uri)
             REQ_PNG_DIR -> exportPngs(uri)
